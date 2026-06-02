@@ -131,6 +131,12 @@
       "mode": "view"
     },
     {
+      "name": "add-task",
+      "title": "Add Task",
+      "description": "Create a new task in the local mise.toml file.",
+      "mode": "view"
+    },
+    {
       "name": "reshim",
       "title": "Reshim",
       "description": "Regenerate mise shims.",
