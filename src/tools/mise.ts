@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import type { ExecFileOptions } from "node:child_process";
+import { getPreferenceValues } from "@raycast/api";
 import { deriveToolUrl, MiseCommandError } from "./utils";
 import type {
   MiseBackend,
@@ -27,6 +28,19 @@ const PATH_SEPARATOR = process.platform === "win32" ? ";" : ":";
 const EXECUTABLE_EXTENSIONS = process.platform === "win32" ? [".exe", ".cmd", ".bat", ""] : [""];
 
 let cachedBinaryPath: string | null = null;
+
+interface Preferences {
+  miseBinPath?: string;
+  miseConfigPath?: string;
+}
+
+function getPreferences(): Preferences {
+  try {
+    return getPreferenceValues<Preferences>();
+  } catch {
+    return {};
+  }
+}
 
 type RunMiseOptions = ExecFileOptions & {
   allowNonZeroExit?: boolean;
@@ -65,9 +79,46 @@ function findBinaryInPath(binary: string): string | undefined {
   return undefined;
 }
 
+function getWindowsCandidates(): string[] {
+  const candidates: string[] = [];
+  const localAppData = process.env.LOCALAPPDATA;
+  const appData = process.env.APPDATA;
+  const userProfile = process.env.USERPROFILE;
+
+  if (localAppData) {
+    candidates.push(join(localAppData, "mise", "bin", "mise.exe"));
+    candidates.push(join(localAppData, "Programs", "mise", "mise.exe"));
+  }
+  if (appData) {
+    candidates.push(join(appData, "mise", "bin", "mise.exe"));
+  }
+  if (userProfile) {
+    candidates.push(join(userProfile, ".local", "bin", "mise.exe"));
+    candidates.push(join(userProfile, ".local", "bin", "mise"));
+  }
+  candidates.push("C:\\mise\\bin\\mise.exe");
+  candidates.push("C:\\ProgramData\\mise\\bin\\mise.exe");
+  return candidates;
+}
+
 function resolveMiseBinary(): string {
   if (cachedBinaryPath) {
     return cachedBinaryPath;
+  }
+
+  // Check user preference override first
+  const prefs = getPreferences();
+  if (prefs.miseBinPath && prefs.miseBinPath.trim().length > 0) {
+    const overridePath = prefs.miseBinPath.trim();
+    const found = findBinary(overridePath) ?? findBinaryInPath(overridePath);
+    if (found) {
+      cachedBinaryPath = found;
+      return found;
+    }
+    // If user specified a path but it's not found, throw a clear error
+    throw new Error(
+      `mise binary not found at the configured path: "${overridePath}". Please check the extension preferences.`,
+    );
   }
 
   const candidates = new Set<string>();
@@ -75,11 +126,18 @@ function resolveMiseBinary(): string {
     candidates.add(process.env.MISE_BIN);
   }
   candidates.add("mise");
-  candidates.add("~/Library/Application Support/mise/bin/mise");
-  candidates.add(join(homedir(), ".local", "bin", "mise"));
-  candidates.add("/opt/homebrew/bin/mise");
-  candidates.add("/usr/local/bin/mise");
-  candidates.add("/usr/bin/mise");
+
+  if (process.platform === "win32") {
+    for (const c of getWindowsCandidates()) {
+      candidates.add(c);
+    }
+  } else {
+    candidates.add("~/Library/Application Support/mise/bin/mise");
+    candidates.add(join(homedir(), ".local", "bin", "mise"));
+    candidates.add("/opt/homebrew/bin/mise");
+    candidates.add("/usr/local/bin/mise");
+    candidates.add("/usr/bin/mise");
+  }
 
   for (const candidate of candidates) {
     if (!candidate) continue;
@@ -98,38 +156,62 @@ function resolveMiseBinary(): string {
     }
   }
 
-  throw new Error("Unable to locate the mise binary. Set MISE_BIN or ensure mise is on PATH.");
+  throw new Error("Unable to locate the mise binary. Set the binary path in extension preferences or ensure mise is on PATH.");
 }
 
 export function getMiseBinary(): string {
   return resolveMiseBinary();
 }
 
+/**
+ * Resets the cached binary path. Call this when the user changes preferences.
+ */
+export function resetBinaryCache(): void {
+  cachedBinaryPath = null;
+}
+
 export async function runMise(args: string[], options: RunMiseOptions = {}) {
   const binary = getMiseBinary();
   const { allowNonZeroExit, ...execOptions } = options;
+  const prefs = getPreferences();
 
-  const extraPaths = [
-    "/opt/homebrew/bin",
-    "/opt/homebrew/sbin",
-    "/usr/local/bin",
-    "/usr/bin",
-    "/bin",
-    "/usr/sbin",
-    "/sbin",
-  ];
+  const isWindows = process.platform === "win32";
+
+  const extraPaths = isWindows
+    ? [
+        process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, "mise", "bin") : "",
+        process.env.USERPROFILE ? join(process.env.USERPROFILE, ".local", "bin") : "",
+        "C:\\mise\\bin",
+        "C:\\Windows\\System32",
+        "C:\\Windows",
+      ].filter(Boolean)
+    : [
+        "/opt/homebrew/bin",
+        "/opt/homebrew/sbin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+        "/usr/sbin",
+        "/sbin",
+      ];
+
   const newPath = extraPaths.join(PATH_SEPARATOR) + PATH_SEPARATOR + (process.env.PATH ?? "");
 
-  const env = {
+  const env: Record<string, string | undefined> = {
     ...process.env,
     CI: process.env.CI ?? "1",
     MISE_SKIP_VERSION_CHECK: process.env.MISE_SKIP_VERSION_CHECK ?? "1",
     MISE_YES: "1",
     MISE_NO_COLOR: "1",
     PATH: newPath,
-    SHELL: process.env.SHELL || "/bin/bash",
+    SHELL: process.env.SHELL || (isWindows ? "cmd.exe" : "/bin/bash"),
     ...execOptions.env,
   };
+
+  // Apply config file override if set in preferences
+  if (prefs.miseConfigPath && prefs.miseConfigPath.trim().length > 0) {
+    env["MISE_CONFIG_FILE"] = prefs.miseConfigPath.trim();
+  }
 
   try {
     const { stdout, stderr } = await execFileAsync(binary, args, {
@@ -487,9 +569,24 @@ export async function updateMise() {
     const env = { ...process.env, PATH: newPath };
 
     try {
-      // We assume 'brew' is in one of these paths
       await execFileAsync("brew", ["list", "mise"], { env });
       await execFileAsync("brew", ["upgrade", "mise"], { env });
+      return;
+    } catch {
+      // fallthrough
+    }
+  }
+
+  if (process.platform === "win32") {
+    // On Windows, try winget first, then scoop, then self-update
+    try {
+      await execFileAsync("winget", ["upgrade", "jdx.mise"], { env: process.env });
+      return;
+    } catch {
+      // fallthrough
+    }
+    try {
+      await execFileAsync("scoop", ["update", "mise"], { env: process.env });
       return;
     } catch {
       // fallthrough
@@ -506,7 +603,6 @@ export async function listAllVersions(name: string): Promise<string[]> {
       .split("\n")
       .map((line) => line.trim())
       .filter(Boolean)
-      // Reverse to show latest versions first
       .reverse()
   );
 }
@@ -557,4 +653,11 @@ export async function cleanCache() {
 
 export async function updatePlugins() {
   await runMise(["plugins", "update"]);
+}
+
+export async function listEnvVars(): Promise<Record<string, string>> {
+  const { stdout } = await runMise(["env", "--json"]);
+  const trimmed = stdout.trim();
+  if (trimmed.length === 0) return {};
+  return JSON.parse(trimmed) as Record<string, string>;
 }

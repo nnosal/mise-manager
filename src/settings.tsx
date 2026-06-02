@@ -1,14 +1,18 @@
-import { Action, ActionPanel, Form, Icon, List, Toast, showToast } from "@raycast/api";
+import { Action, ActionPanel, Form, Icon, List, Toast, openExtensionPreferences, showToast } from "@raycast/api";
 import { usePromise } from "@raycast/utils";
 import { useState } from "react";
-import { formatMiseError, listSettings, updateSetting, MiseSetting } from "./tools/mise";
+import { formatMiseError, getPreferenceValues, listSettings, updateSetting, MiseSetting, resetBinaryCache } from "./tools/mise";
 
 export default function SettingsCommand() {
   const { data, isLoading, error, revalidate } = usePromise(listSettings, []);
   const settings = data ?? [];
 
   return (
-    <List isLoading={isLoading} searchBarPlaceholder="Filter settings" throttle>
+    <List
+      isLoading={isLoading}
+      searchBarPlaceholder="Filter settings"
+      throttle
+    >
       {error ? (
         <List.EmptyView
           icon={Icon.ExclamationMark}
@@ -17,6 +21,11 @@ export default function SettingsCommand() {
           actions={
             <ActionPanel>
               <Action title="Retry" onAction={() => revalidate()} />
+              <Action
+                title="Open Extension Preferences"
+                icon={Icon.Gear}
+                onAction={() => openExtensionPreferences()}
+              />
             </ActionPanel>
           }
         />
@@ -89,6 +98,17 @@ function SettingItem({ setting, onRefresh }: { setting: MiseSetting; onRefresh: 
             <Action.CopyToClipboard title="Copy Setting" content={`${setting.key}=${setting.value}`} />
             <Action.CopyToClipboard title="Copy Value" content={setting.value} />
             <Action.CopyToClipboard title="Copy Key" content={setting.key} />
+          </ActionPanel.Section>
+          <ActionPanel.Section title="Extension">
+            <Action
+              title="Open Extension Preferences"
+              icon={Icon.Gear}
+              shortcut={{ modifiers: ["cmd", "shift"], key: "," }}
+              onAction={() => {
+                resetBinaryCache();
+                openExtensionPreferences();
+              }}
+            />
           </ActionPanel.Section>
           <Action
             title="Refresh"

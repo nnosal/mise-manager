@@ -6,7 +6,8 @@
   "icon": "extension-icon.png",
   "author": "imbolt",
   "platforms": [
-    "macOS"
+    "macOS",
+    "Windows"
   ],
   "categories": [
     "Productivity",
@@ -14,6 +15,24 @@
     "System"
   ],
   "license": "MIT",
+  "preferences": [
+    {
+      "name": "miseBinPath",
+      "type": "textfield",
+      "required": false,
+      "title": "Mise Executable Path (override)",
+      "description": "Override the auto-detected mise binary path. Leave empty to auto-detect from standard locations.",
+      "placeholder": "e.g. C:\\Users\\you\\.local\\bin\\mise.exe or /custom/path/mise"
+    },
+    {
+      "name": "miseConfigPath",
+      "type": "textfield",
+      "required": false,
+      "title": "Mise Config File Path (override)",
+      "description": "Override the mise config file path. Leave empty to use mise default (~/.config/mise/config.toml).",
+      "placeholder": "e.g. /home/user/.config/mise/config.toml"
+    }
+  ],
   "commands": [
     {
       "name": "show-installed",
@@ -49,6 +68,12 @@
       "name": "settings",
       "title": "Settings",
       "description": "View and update mise configuration options.",
+      "mode": "view"
+    },
+    {
+      "name": "show-env-vars",
+      "title": "Environment Variables",
+      "description": "Show the environment variables exported by mise for the current shell.",
       "mode": "view"
     },
     {
