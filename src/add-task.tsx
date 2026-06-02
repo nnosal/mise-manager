@@ -7,7 +7,7 @@ import {
   showToast,
   popToRoot,
   LocalStorage,
-  useNavigation,
+  open,
 } from "@raycast/api";
 import { useEffect, useState } from "react";
 import { formatMiseError, runMise, listTasks, runDoctor } from "./tools/mise";
@@ -15,10 +15,13 @@ import type { MiseTask } from "./tools/types";
 import { homedir } from "node:os";
 import { join, dirname, basename } from "node:path";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 
+const execFileAsync = promisify(execFile);
 const STORAGE_KEY = "add-task:extra-config-files";
 
-// ─── helpers ─────────────────────────────────────────────────────────────────
+// ─── helpers ────────────────────────────────────────────────────────────
 
 async function getActiveConfigFiles(): Promise<string[]> {
   try {
@@ -34,23 +37,31 @@ async function getActiveConfigFiles(): Promise<string[]> {
 async function loadExtraFiles(): Promise<string[]> {
   const raw = await LocalStorage.getItem<string>(STORAGE_KEY);
   if (!raw) return [];
-  try {
-    return JSON.parse(raw) as string[];
-  } catch {
-    return [];
-  }
+  try { return JSON.parse(raw) as string[]; } catch { return []; }
 }
 
 async function saveExtraFiles(files: string[]): Promise<void> {
   await LocalStorage.setItem(STORAGE_KEY, JSON.stringify(files));
 }
 
-// mise file-task directories: prefer .mise/tasks/, fallback to mise/tasks/
+// Use macOS open dialog via osascript to pick a .toml file
+async function pickTomlFile(): Promise<string | null> {
+  if (process.platform !== "darwin") return null;
+  try {
+    const script = `tell application "System Events" to return POSIX path of (choose file with prompt "Select a mise .toml config file" of type {"toml", "public.plain-text"})`;
+    const { stdout } = await execFileAsync("osascript", ["-e", script]);
+    const path = stdout.trim();
+    return path.length > 0 ? path : null;
+  } catch {
+    return null;
+  }
+}
+
 function defaultFileTaskDir(configFilePath: string): string {
   const dir = dirname(configFilePath);
   const dotMise = join(dir, ".mise", "tasks");
   if (existsSync(dotMise)) return dotMise;
-  return join(dir, "mise", "tasks");
+  return join(dir, ".mise", "tasks");
 }
 
 function sanitizeShebang(lang: string): string {
@@ -67,12 +78,9 @@ function sanitizeShebang(lang: string): string {
   return map[lang] ?? `#!/usr/bin/env ${lang}`;
 }
 
-// ─── component ───────────────────────────────────────────────────────────────
+// ─── component ──────────────────────────────────────────────────────────────
 
 export default function AddTaskCommand() {
-  const { pop } = useNavigation();
-
-  // ── state ──
   const [configFiles, setConfigFiles] = useState<string[]>([]);
   const [extraFiles, setExtraFiles] = useState<string[]>([]);
   const [tasks, setTasks] = useState<MiseTask[]>([]);
@@ -83,11 +91,9 @@ export default function AddTaskCommand() {
   const [fileTaskDir, setFileTaskDir] = useState<string>("");
   const [shell, setShell] = useState<string>("bash");
 
-  // validation
   const [nameError, setNameError] = useState<string | undefined>();
   const [runError, setRunError] = useState<string | undefined>();
 
-  // ── load data ──
   useEffect(() => {
     (async () => {
       const [active, extra, taskList] = await Promise.all([
@@ -95,12 +101,10 @@ export default function AddTaskCommand() {
         loadExtraFiles(),
         listTasks().catch(() => [] as MiseTask[]),
       ]);
-
-      const all = Array.from(new Set([...active, ...extra]));
       setConfigFiles(active);
       setExtraFiles(extra);
       setTasks(taskList);
-
+      const all = Array.from(new Set([...active, ...extra]));
       if (all.length > 0) {
         setSelectedConfig(all[0]);
         setFileTaskDir(defaultFileTaskDir(all[0]));
@@ -111,21 +115,25 @@ export default function AddTaskCommand() {
 
   const allConfigFiles = Array.from(new Set([...configFiles, ...extraFiles]));
 
-  // ── add extra file ──
-  async function handleAddFile(path: string) {
+  async function handleAddFile() {
+    const path = await pickTomlFile();
+    if (!path) return;
     if (!path.endsWith(".toml")) {
-      await showToast({ style: Toast.Style.Failure, title: "Select a .toml file" });
+      await showToast({ style: Toast.Style.Failure, title: "Please select a .toml file" });
       return;
     }
-    if (allConfigFiles.includes(path)) return;
+    if (allConfigFiles.includes(path)) {
+      await showToast({ style: Toast.Style.Failure, title: "File already in list" });
+      return;
+    }
     const updated = [...extraFiles, path];
     setExtraFiles(updated);
     await saveExtraFiles(updated);
     setSelectedConfig(path);
     setFileTaskDir(defaultFileTaskDir(path));
+    await showToast({ style: Toast.Style.Success, title: "Config file added", message: path });
   }
 
-  // ── remove extra file ──
   async function handleRemoveFile(path: string) {
     if (configFiles.includes(path)) {
       await showToast({ style: Toast.Style.Failure, title: "Cannot remove active config file" });
@@ -134,76 +142,63 @@ export default function AddTaskCommand() {
     const updated = extraFiles.filter((f) => f !== path);
     setExtraFiles(updated);
     await saveExtraFiles(updated);
-    if (selectedConfig === path) {
-      const fallback = allConfigFiles.find((f) => f !== path) ?? "";
-      setSelectedConfig(fallback);
-      if (fallback) setFileTaskDir(defaultFileTaskDir(fallback));
-    }
+    const fallback = allConfigFiles.find((f) => f !== path) ?? "";
+    setSelectedConfig(fallback);
+    if (fallback) setFileTaskDir(defaultFileTaskDir(fallback));
+    await showToast({ style: Toast.Style.Success, title: "Removed from list" });
   }
 
-  // ── submit ──
   async function handleSubmit(values: Record<string, string | string[] | boolean>) {
     const name = String(values.name ?? "").trim();
     const run = String(values.run ?? "").trim();
     const isFile = taskType === "file";
 
     if (!name) { setNameError("Task name is required"); return; }
-    if (!run && !isFile) { setRunError("Command is required for TOML tasks"); return; }
-    if (!run && isFile) { setRunError("Script body is required for file tasks"); return; }
+    if (!run) { setRunError(isFile ? "Script body is required" : "Command is required"); return; }
 
     const toast = await showToast({ style: Toast.Style.Animated, title: `Creating task "${name}"…` });
 
     try {
       if (isFile) {
-        // ── File task ──────────────────────────────────────────────────────
-        const dir = fileTaskDir || defaultFileTaskDir(selectedConfig || join(homedir(), ".config", "mise", "config.toml"));
+        const dir = fileTaskDir || defaultFileTaskDir(
+          selectedConfig || join(homedir(), ".config", "mise", "config.toml"),
+        );
         if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-
         const shebang = sanitizeShebang(shell);
         const body = `${shebang}\n\n${run}\n`;
         const filePath = join(dir, name);
         writeFileSync(filePath, body, { mode: 0o755 });
 
-        // apply metadata via mise tasks add --file
+        // best-effort: register metadata via mise tasks add --file
         const args = ["tasks", "add", "--file"];
-        const configDir = dirname(selectedConfig || join(homedir(), ".config", "mise", "config.toml"));
-        args.push("-C", configDir);
-
+        if (selectedConfig) args.push("-C", dirname(selectedConfig));
         const description = String(values.description ?? "").trim();
         if (description) args.push("--description", description);
-
-        const aliases = (values.alias as string ?? "").split(",").map((a) => a.trim()).filter(Boolean);
-        for (const a of aliases) args.push("--alias", a);
-
+        for (const a of (values.alias as string ?? "").split(",").map((x) => x.trim()).filter(Boolean)) {
+          args.push("--alias", a);
+        }
         args.push(name);
-        await runMise(args).catch(() => null); // best-effort
+        await runMise(args).catch(() => null);
 
         toast.style = Toast.Style.Success;
         toast.title = `File task "${name}" created`;
         toast.message = filePath;
       } else {
-        // ── TOML task ──────────────────────────────────────────────────────
         const args = ["tasks", "add"];
-
-        // target directory from selected config
-        if (selectedConfig) {
-          args.push("-C", dirname(selectedConfig));
-        }
+        if (selectedConfig) args.push("-C", dirname(selectedConfig));
 
         const description = String(values.description ?? "").trim();
         if (description) args.push("--description", description);
 
-        const aliases = (values.alias as string ?? "").split(",").map((a) => a.trim()).filter(Boolean);
-        for (const a of aliases) args.push("--alias", a);
+        for (const a of (values.alias as string ?? "").split(",").map((x) => x.trim()).filter(Boolean))
+          args.push("--alias", a);
 
-        const depends = values.depends as string[] ?? [];
-        for (const d of depends) args.push("--depends", d);
-
-        const dependsPost = values.dependsPost as string[] ?? [];
-        for (const d of dependsPost) args.push("--depends-post", d);
-
-        const waitFor = values.waitFor as string[] ?? [];
-        for (const w of waitFor) args.push("--wait-for", w);
+        for (const d of (values.depends as string[] ?? []))
+          args.push("--depends", d);
+        for (const d of (values.dependsPost as string[] ?? []))
+          args.push("--depends-post", d);
+        for (const w of (values.waitFor as string[] ?? []))
+          args.push("--wait-for", w);
 
         const dir = String(values.dir ?? "").trim();
         if (dir) args.push("--dir", dir);
@@ -214,11 +209,10 @@ export default function AddTaskCommand() {
         const runWindows = String(values.runWindows ?? "").trim();
         if (runWindows) args.push("--run-windows", runWindows);
 
-        const sources = (values.sources as string ?? "").split(",").map((s) => s.trim()).filter(Boolean);
-        for (const s of sources) args.push("--sources", s);
-
-        const outputs = (values.outputs as string ?? "").split(",").map((o) => o.trim()).filter(Boolean);
-        for (const o of outputs) args.push("--outputs", o);
+        for (const s of (values.sources as string ?? "").split(",").map((x) => x.trim()).filter(Boolean))
+          args.push("--sources", s);
+        for (const o of (values.outputs as string ?? "").split(",").map((x) => x.trim()).filter(Boolean))
+          args.push("--outputs", o);
 
         if (values.isGlobal) args.push("--global");
         if (values.isHidden) args.push("--hide");
@@ -227,7 +221,6 @@ export default function AddTaskCommand() {
         if (values.isRaw) args.push("--raw");
 
         args.push(name, "--", ...run.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) ?? [run]);
-
         await runMise(args);
 
         toast.style = Toast.Style.Success;
@@ -242,7 +235,6 @@ export default function AddTaskCommand() {
     }
   }
 
-  // ── render ──
   return (
     <Form
       isLoading={loading}
@@ -250,28 +242,29 @@ export default function AddTaskCommand() {
       actions={
         <ActionPanel>
           <Action.SubmitForm title="Create Task" icon={Icon.Plus} onSubmit={handleSubmit} />
-          <Action.PickFile
+          <Action
             title="Add Config File to List"
             icon={Icon.Folder}
-            extensions={["toml"]}
-            onPick={handleAddFile}
+            shortcut={{ modifiers: ["cmd", "shift"], key: "o" }}
+            onAction={handleAddFile}
           />
           {extraFiles.includes(selectedConfig) && (
             <Action
               title="Remove Selected Config from List"
               icon={Icon.Trash}
               style={Action.Style.Destructive}
+              shortcut={{ modifiers: ["cmd", "shift"], key: "delete" }}
               onAction={() => handleRemoveFile(selectedConfig)}
             />
           )}
         </ActionPanel>
       }
     >
-      {/* ── Target config file ── */}
+      {/* Target config file */}
       <Form.Dropdown
         id="targetConfig"
         title="Target Config File"
-        info="Task will be written to this file. Use ⌘⏎ to add a new file to the list."
+        info="Task will be written to this file. Use ⌘⇧O to open file picker and add a new config to the list."
         value={selectedConfig}
         onChange={(val) => {
           setSelectedConfig(val);
@@ -293,15 +286,15 @@ export default function AddTaskCommand() {
           </Form.Dropdown.Section>
         )}
         {allConfigFiles.length === 0 && (
-          <Form.Dropdown.Item value="" title="No config file found — add one with ⌘⏎" />
+          <Form.Dropdown.Item value="" title="No config found — add one with ⌘⇧O" />
         )}
       </Form.Dropdown>
 
-      {/* ── Task type ── */}
+      {/* Task type */}
       <Form.Dropdown
         id="taskType"
         title="Task Type"
-        info="TOML: inline in mise.toml. File: standalone script in mise-tasks/ or .mise/tasks/"
+        info="TOML: inline in mise.toml. File: standalone executable script in .mise/tasks/"
         value={taskType}
         onChange={(v) => setTaskType(v as "toml" | "file")}
       >
@@ -315,21 +308,21 @@ export default function AddTaskCommand() {
           title="Script Directory"
           value={fileTaskDir}
           onChange={setFileTaskDir}
-          info="Directory where the script file will be created. Defaults to .mise/tasks/ next to the selected config."
+          info="Directory where the script file will be created (.mise/tasks/ next to the selected config)"
           placeholder={join(homedir(), ".mise", "tasks")}
         />
       )}
 
       <Form.Separator />
 
-      {/* ── Identity ── */}
+      {/* Identity */}
       <Form.TextField
         id="name"
         title="Task Name"
         placeholder="e.g. pre-commit, build, test"
         error={nameError}
         onChange={() => setNameError(undefined)}
-        info="Name of the task (e.g. mise run <name>)"
+        info="Name used to run the task: mise run <name>"
       />
       <Form.TextField
         id="description"
@@ -345,13 +338,13 @@ export default function AddTaskCommand() {
 
       <Form.Separator />
 
-      {/* ── Command ── */}
+      {/* Command */}
       {taskType === "file" ? (
         <Form.Dropdown
           id="shellLang"
           title="Shell / Language"
           value={shell}
-          onChange={(v) => setShell(v)}
+          onChange={setShell}
           info="Sets the shebang line of the script file"
         >
           {[
@@ -388,8 +381,8 @@ export default function AddTaskCommand() {
         onChange={() => setRunError(undefined)}
         info={
           taskType === "file"
-            ? `Multi-line script. Shebang (#!/usr/bin/env ${shell}) added automatically.`
-            : "Command to run. Multi-line supported — each line becomes a step."
+            ? `Multi-line script. Shebang (#!/usr/bin/env ${shell}) is added automatically.`
+            : "Command to run. Multi-line: each line becomes a step."
         }
         enableMarkdown={false}
       />
@@ -405,7 +398,7 @@ export default function AddTaskCommand() {
 
       <Form.Separator />
 
-      {/* ── Dependencies ── */}
+      {/* Dependencies */}
       <Form.TagPicker
         id="depends"
         title="Depends On"
@@ -441,7 +434,7 @@ export default function AddTaskCommand() {
 
       <Form.Separator />
 
-      {/* ── Execution ── */}
+      {/* Execution */}
       <Form.TextField
         id="dir"
         title="Working Directory"
@@ -449,7 +442,6 @@ export default function AddTaskCommand() {
         info="Run the task in a specific directory (--dir)"
       />
 
-      {/* ── File/glob options (TOML only) ── */}
       {taskType === "toml" && (
         <>
           <Form.TextField
@@ -462,14 +454,14 @@ export default function AddTaskCommand() {
             id="outputs"
             title="Outputs (globs)"
             placeholder="dist/**/*.js"
-            info="Output file globs — task skipped if newer than sources (--outputs)"
+            info="Output file globs (--outputs)"
           />
         </>
       )}
 
       <Form.Separator />
 
-      {/* ── Flags ── */}
+      {/* Flags */}
       <Form.Checkbox id="isGlobal" title="Global" label="Add to global config (--global)" defaultValue={false} />
       <Form.Checkbox id="isHidden" title="Hidden" label="Hide from task list (--hide)" defaultValue={false} />
       <Form.Checkbox id="isQuiet" title="Quiet" label="Don't print command before running (--quiet)" defaultValue={false} />
