@@ -632,11 +632,31 @@ export async function unuseTool(name: string, options: { path?: string } = {}) {
   await runMise(args);
 }
 
-export async function listTasks(): Promise<MiseTask[]> {
-  const { stdout } = await runMise(["tasks", "ls", "--json"]);
+function parseTasksJson(raw: Record<string, unknown>[]): MiseTask[] {
+  return raw.map((t) => ({
+    name: String(t.name ?? ""),
+    description: t.description ? String(t.description) : undefined,
+    source: t.source ? String(t.source) : undefined,
+    file: t.file ? String(t.file) : null,
+    aliases: Array.isArray(t.aliases) ? t.aliases.map(String).filter(Boolean) : [],
+    depends: Array.isArray(t.depends) ? t.depends.map(String).filter(Boolean) : [],
+    dependsPost: Array.isArray(t.depends_post) ? t.depends_post.map(String).filter(Boolean) : [],
+    waitFor: Array.isArray(t.wait_for) ? t.wait_for.map(String).filter(Boolean) : [],
+    run: Array.isArray(t.run) ? t.run.map(String).filter(Boolean) : [],
+    dir: t.dir ? String(t.dir) : null,
+    shell: t.shell ? String(t.shell) : null,
+    hide: Boolean(t.hide),
+    global: Boolean(t.global),
+    quiet: Boolean(t.quiet),
+    silent: Boolean(t.silent),
+  }));
+}
+
+export async function listTasks(cwd?: string): Promise<MiseTask[]> {
+  const { stdout } = await runMise(["tasks", "ls", "--json", "--all"], cwd ? { cwd } : {});
   const trimmed = stdout.trim();
   if (trimmed.length === 0) return [];
-  return JSON.parse(trimmed) as MiseTask[];
+  return parseTasksJson(JSON.parse(trimmed) as Record<string, unknown>[]);
 }
 
 export function getTaskRunCommand(taskName: string): string {

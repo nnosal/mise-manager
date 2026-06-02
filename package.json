@@ -125,6 +125,12 @@
       "mode": "no-view"
     },
     {
+      "name": "edit-config",
+      "title": "Edit Config File",
+      "description": "Open a mise config file in your default editor.",
+      "mode": "view"
+    },
+    {
       "name": "run-task",
       "title": "Run Task",
       "description": "List and run project tasks defined in mise.toml.",

@@ -75,6 +75,16 @@ export interface MiseTask {
   name: string;
   description?: string;
   source?: string;
+  file?: string | null;
   aliases?: string[];
   depends?: string[];
+  dependsPost?: string[];
+  waitFor?: string[];
+  run?: string[];
+  dir?: string | null;
+  shell?: string | null;
+  hide?: boolean;
+  global?: boolean;
+  quiet?: boolean;
+  silent?: boolean;
 }
